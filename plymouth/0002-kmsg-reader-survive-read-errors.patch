@@ -1,0 +1,189 @@
+From 2e8af2f3b7ea2db6e5d3d77fa20a5ccdf7a2ccbf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 15:58:02 +0800
+Subject: [PATCH] kmsg-reader: survive lost records, and never stop a freed
+ watch
+
+When the kernel overwrites /dev/kmsg records a reader has not read yet
+(a busy log, e.g. drm.debug), poll reports EPOLLERR and read returns
+EPIPE. FIONREAD is not supported on /dev/kmsg, so the event loop takes
+EPOLLERR as a hang-up: it frees the fd watch and its destinations. The
+kmsg reader registered no disconnect handler and kept the freed fd_watch.
+When the daemon detaches from the session (plymouth deactivate, quit),
+ply_kmsg_reader_stop stopped that watch and plymouthd aborted on
+"assert (destination != NULL)" in ply_event_loop_stop_watching_fd;
+clients waiting on deactivate got no answer until the core dump ended.
+
+* A disconnect handler forgets the freed watch, closes the fd and reopens
+  /dev/kmsg 0.1 s later, outside the loop's teardown of the old source.
+  Stopping or freeing the reader cancels a pending reopen.
+* In the read handler, EPIPE, EAGAIN and EINTR keep the reader going; any
+  other error stops it and clears fd_watch and kmsg_fd.
+* A new reader starts with kmsg_fd = -1, not 0 (calloc), so stopping a
+  reader that never started does nothing, and starting twice is a no-op.
+
+Reproduced with printk_devkmsg=on, a reader on the default loop and a
+flood of /dev/kmsg writes: before, ply_kmsg_reader_stop crashes on the
+freed watch; after, the reader reopens, receives later messages and stops
+cleanly.
+---
+ src/libply-splash-core/ply-kmsg-reader.c | 82 ++++++++++++++++++++++--
+ src/libply-splash-core/ply-kmsg-reader.h |  2 +
+ 2 files changed, 77 insertions(+), 7 deletions(-)
+
+diff --git a/src/libply-splash-core/ply-kmsg-reader.c b/src/libply-splash-core/ply-kmsg-reader.c
+index b225fde..13b1055 100644
+--- a/src/libply-splash-core/ply-kmsg-reader.c
++++ b/src/libply-splash-core/ply-kmsg-reader.c
+@@ -23,6 +23,7 @@
+ #include "ply-event-loop.h"
+ #include "ply-logger.h"
+ #include "ply-utils.h"
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -155,17 +156,31 @@ handle_kmsg_message (ply_kmsg_reader_t *kmsg_reader,
+                 free (format_begin);
+ 
+                 return 0;
+-        } else {
+-                ply_event_loop_stop_watching_fd (ply_event_loop_get_default (), kmsg_reader->fd_watch);
+-                close (kmsg_reader->kmsg_fd);
+-                return -1;
+         }
++
++        /* EPIPE: the kernel overwrote records before they were read (a busy
++         * log, e.g. drm.debug); the next read goes on from the oldest one
++         * left. EAGAIN/EINTR: nothing to read right now. */
++        if (bytes_read < 0 && (errno == EPIPE || errno == EAGAIN || errno == EINTR))
++                return 0;
++
++        /* Stop for good, and say so: ply_kmsg_reader_stop must not stop
++         * the freed watch or close the fd a second time. */
++        ply_event_loop_stop_watching_fd (ply_event_loop_get_default (), kmsg_reader->fd_watch);
++        kmsg_reader->fd_watch = NULL;
++        close (kmsg_reader->kmsg_fd);
++        kmsg_reader->kmsg_fd = -1;
++        return -1;
+ }
+ 
++static void cancel_reopen (ply_kmsg_reader_t *kmsg_reader);
++
+ ply_kmsg_reader_t *
+ ply_kmsg_reader_new (void)
+ {
+         ply_kmsg_reader_t *kmsg_reader = calloc (1, sizeof(ply_kmsg_reader_t));
++        /* Not started: 0 would be a valid fd for ply_kmsg_reader_stop. */
++        kmsg_reader->kmsg_fd = -1;
+         kmsg_reader->kmsg_trigger = ply_trigger_new (NULL);
+         kmsg_reader->kmsg_messages = ply_list_new ();
+ 
+@@ -191,6 +206,8 @@ ply_kmsg_reader_free (ply_kmsg_reader_t *kmsg_reader)
+         if (kmsg_reader == NULL)
+                 return;
+ 
++        cancel_reopen (kmsg_reader);
++
+         ply_list_foreach (kmsg_reader->kmsg_messages, node) {
+                 kmsg_message = ply_list_node_get_data (node);
+                 ply_kmsg_message_free (kmsg_message);
+@@ -200,9 +217,57 @@ ply_kmsg_reader_free (ply_kmsg_reader_t *kmsg_reader)
+         free (kmsg_reader);
+ }
+ 
++static void
++on_kmsg_reopen_timeout (ply_kmsg_reader_t *kmsg_reader,
++                        ply_event_loop_t  *loop)
++{
++        kmsg_reader->reopen_pending = false;
++        ply_kmsg_reader_start (kmsg_reader);
++}
++
++/* When the kernel overwrote records this reader had not read yet, polling
++ * /dev/kmsg reports EPOLLERR, and FIONREAD (unsupported there) says nothing
++ * is pending, so the event loop takes the fd as hung up: it frees the watch
++ * and its destinations itself. Forget both here, or ply_kmsg_reader_stop
++ * would stop the freed watch (assert in ply_event_loop_stop_watching_fd),
++ * then reopen /dev/kmsg once the loop is done with the old source. */
++static void
++on_kmsg_disconnected (ply_kmsg_reader_t *kmsg_reader,
++                      int                fd)
++{
++        ply_trace ("/dev/kmsg lost records; reopening it");
++        kmsg_reader->fd_watch = NULL;
++        if (kmsg_reader->kmsg_fd >= 0)
++                close (kmsg_reader->kmsg_fd);
++        kmsg_reader->kmsg_fd = -1;
++
++        if (kmsg_reader->reopen_pending)
++                return;
++        kmsg_reader->reopen_pending = true;
++        ply_event_loop_watch_for_timeout (ply_event_loop_get_default (), 0.1,
++                                          (ply_event_loop_timeout_handler_t)
++                                          on_kmsg_reopen_timeout,
++                                          kmsg_reader);
++}
++
++static void
++cancel_reopen (ply_kmsg_reader_t *kmsg_reader)
++{
++        if (!kmsg_reader->reopen_pending)
++                return;
++        kmsg_reader->reopen_pending = false;
++        ply_event_loop_stop_watching_for_timeout (ply_event_loop_get_default (),
++                                                  (ply_event_loop_timeout_handler_t)
++                                                  on_kmsg_reopen_timeout,
++                                                  kmsg_reader);
++}
++
+ void
+ ply_kmsg_reader_start (ply_kmsg_reader_t *kmsg_reader)
+ {
++        if (kmsg_reader->kmsg_fd >= 0)
++                return;
++
+         kmsg_reader->kmsg_fd = open ("/dev/kmsg", O_RDWR | O_NONBLOCK);
+         if (kmsg_reader->kmsg_fd < 0)
+                 return;
+@@ -211,18 +276,21 @@ ply_kmsg_reader_start (ply_kmsg_reader_t *kmsg_reader)
+ 
+         kmsg_reader->fd_watch = ply_event_loop_watch_fd (ply_event_loop_get_default (), kmsg_reader->kmsg_fd, PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
+                                                          (ply_event_handler_t) handle_kmsg_message,
+-                                                         NULL,
++                                                         (ply_event_handler_t) on_kmsg_disconnected,
+                                                          kmsg_reader);
+ }
+ 
+ void
+ ply_kmsg_reader_stop (ply_kmsg_reader_t *kmsg_reader)
+ {
++        cancel_reopen (kmsg_reader);
++
+         if (kmsg_reader->kmsg_fd < 0)
+                 return;
+ 
+-        ply_event_loop_stop_watching_fd (ply_event_loop_get_default (),
+-                                         kmsg_reader->fd_watch);
++        if (kmsg_reader->fd_watch != NULL)
++                ply_event_loop_stop_watching_fd (ply_event_loop_get_default (),
++                                                 kmsg_reader->fd_watch);
+         kmsg_reader->fd_watch = NULL;
+ 
+         close (kmsg_reader->kmsg_fd);
+diff --git a/src/libply-splash-core/ply-kmsg-reader.h b/src/libply-splash-core/ply-kmsg-reader.h
+index cec3deb..21d0c69 100644
+--- a/src/libply-splash-core/ply-kmsg-reader.h
++++ b/src/libply-splash-core/ply-kmsg-reader.h
+@@ -43,6 +43,8 @@ struct _ply_kmsg_reader
+ {
+         int             kmsg_fd;
+         ply_fd_watch_t *fd_watch;
++        /* /dev/kmsg was dropped by the event loop; a timeout reopens it. */
++        int             reopen_pending;
+         ply_trigger_t  *kmsg_trigger;
+         ply_list_t     *kmsg_messages;
+ };
+-- 
+2.43.0
+
