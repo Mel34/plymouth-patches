@@ -1,15 +1,20 @@
 # plymouth-patches
 
 Patches for [Plymouth](https://gitlab.freedesktop.org/plymouth/plymouth),
-kept as a [pot](https://github.com/Mel34/pot) cookbook recipe for Arch's
-`plymouth` package. Written for [rediwm](https://github.com/oxydizer/rediwm)
-and its display manager, which hand the screen from the boot splash to the
-greeter and on to the desktop without a black frame.
+with a ready-to-build Arch package (`arch/`) and a
+[pot](https://github.com/Mel34/pot) cookbook recipe (`plymouth/`). Written
+for [rediwm](https://github.com/oxydizer/rediwm) and its display manager,
+which hand the screen from the boot splash to the greeter and on to the
+desktop without a black frame.
+
+**These patches were written by an AI (Claude)** and are not part of
+upstream Plymouth. They were tested on one machine (amdgpu, one DisplayPort
+HDR10 monitor). Use them if that is acceptable to you.
 
 | Patch | What it does | Upstream |
 |---|---|---|
-| `0001-drm-optional-HDR10-scan-out.patch` | Opt-in HDR10 scan-out in the DRM renderer (`plymouth.hdr`) | not sent yet |
-| `0002-kmsg-reader-survive-read-errors.patch` | Fixes a plymouthd abort when `/dev/kmsg` loses records | not sent yet |
+| `0001-drm-optional-HDR10-scan-out.patch` | Opt-in HDR10 scan-out in the DRM renderer (`plymouth.hdr`) | not sent; upstream has no HDR scan-out |
+| `0002-kmsg-reader-survive-read-errors.patch` | Fixes a plymouthd abort when `/dev/kmsg` loses records | fixed upstream on 2026-07-24, not yet released |
 
 Each patch applies on its own. Tested on Arch `plymouth 26.134.222-3`
 (kernel 7.3 zen, amdgpu, DP monitor at 2560x1440, HDR10).
@@ -71,6 +76,36 @@ fd and reopens `/dev/kmsg` 0.1 s later. It also keeps reading after
 `tests/kmsg-reader-flood.c` reproduces the crash: unpatched libraries
 segfault (or assert) in `ply_kmsg_reader_stop`; patched, the reader reopens,
 receives a later message and stops cleanly.
+
+## Arch package
+
+`arch/PKGBUILD` builds `plymouth-hdr`: Arch's `plymouth 26.134.222-3`
+recipe, unchanged except that `prepare()` also applies both patches. It
+provides and conflicts with `plymouth`, so installing it replaces the stock
+package (mkinitcpio hooks included).
+
+```sh
+git clone https://github.com/Mel34/plymouth-patches
+cd plymouth-patches/arch
+makepkg -si
+```
+
+Then rebuild the initramfs (`sudo mkinitcpio -P`), and for 0001 add
+`plymouth.hdr` to the kernel command line (see "Using it with pot", step 4).
+The two patch files in `arch/` are links to `plymouth/`; for the AUR, copy
+them in and run `makepkg --printsrcinfo > .SRCINFO`.
+
+When Arch moves to a newer Plymouth, 0002 is no longer needed (the release
+carries upstream's fix) and 0001 needs a rebase: the DRM renderer was
+reworked upstream after 26.134. Until then, keep `pkgver` at 26.134.222.
+
+## 0002 upstream
+
+Plymouth's maintainer fixed the same crash in
+`ply-event-loop: Ignore events for stopped sources`,
+`ply-event-loop: Dispatch ready descriptors without FIONREAD` and three
+`ply-kmsg-reader:` commits (2026-07-24), with `tests/test-kmsg-reader.c`.
+They are on `main` but in no release yet (the newest is 26.134.222).
 
 ## Using it with pot
 
